@@ -8,14 +8,15 @@ without switching apps.
 
 - The window (top right) shows the current step in large text, its details,
   and an optional frame over the part of the screen it is about.
-- Answer: **Ctrl+Right** done, **Ctrl+1..9** pick an answer, **Ctrl+Down**
+- Answer: **Ctrl+Right** done, **Ctrl+1..9** pick an answer, **Ctrl+0**
   problem (Claude will look), **Ctrl+Left** back one step. Or hold **<** for
   the mouse and click the buttons.
 - Some steps tick themselves when a menu opens or a quest starts or ends.
 - A guide can be a prioritized list instead of fixed steps: items wait until
   they are ready (after some quests, after a game restart) and the window
-  shows the most important ready one. **Ctrl+Up** goes to the next ready
-  item; "Not now" brings an item back after the next quest; a banner says
+  shows the most important ready one. **Ctrl+Up/Down** step through every
+  unfinished item in priority order (ready ones first, then waiting ones,
+  which can be answered early); "Not now" brings an item back after the next quest; a banner says
   when a quest makes items ready.
 - **Ctrl+Insert** hides or shows the window; it comes back by itself when
   Claude sends new steps (the border lights up, "New from Claude").

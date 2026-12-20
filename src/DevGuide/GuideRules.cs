@@ -36,9 +36,10 @@ public sealed class Step
 }
 
 // What decides which items are ready, besides the answers.
-public readonly record struct GuideState(bool Restarted, IReadOnlyCollection<string> Menus, int Offset)
+// Selected: an item chosen with Ctrl+Up/Down ("" = automatic).
+public readonly record struct GuideState(bool Restarted, IReadOnlyCollection<string> Menus, string Selected)
 {
-    public static readonly GuideState Plain = new(false, [], 0);
+    public static readonly GuideState Plain = new(false, [], "");
 }
 
 public sealed class StepResult
@@ -107,11 +108,17 @@ public static class GuideRules
     // The first step not answered yet, or -1 when all are.
     public static int Current(Guide guide, Progress progress) => Current(guide, progress, GuideState.Plain);
 
-    // The item to show: a ready item whose FocusMenu is on screen, else the
-    // ready items by priority (then file order), Offset of them skipped
-    // (Ctrl+Up); -1 when none is ready.
+    // The item to show: the one chosen with Ctrl+Up/Down while it is not done
+    // (ready or waiting: a waiting one can be answered early), else a ready
+    // item whose FocusMenu is on screen, else the first ready item by priority
+    // (then file order); -1 when none is ready.
     public static int Current(Guide guide, Progress progress, GuideState state)
     {
+        if (state.Selected.Length > 0)
+        {
+            int chosen = guide.Steps.FindIndex(s => s.Id == state.Selected);
+            if (chosen >= 0 && Browse(guide, progress, state).Contains(chosen)) return chosen;
+        }
         var ready = ReadyOrder(guide, progress, state);
         if (ready.Count == 0) return -1;
         foreach (var i in ready)
@@ -119,7 +126,27 @@ public static class GuideRules
             var focus = guide.Steps[i].FocusMenu;
             if (focus.Length > 0 && state.Menus.Any(m => m.Contains(focus, StringComparison.OrdinalIgnoreCase))) return i;
         }
-        return ready[((state.Offset % ready.Count) + ready.Count) % ready.Count];
+        return ready[0];
+    }
+
+    // What Ctrl+Up/Down step through: ready items, then waiting ones, each by priority (done ones left out).
+    public static List<int> Browse(Guide guide, Progress progress, GuideState state)
+    {
+        var ready = ReadyOrder(guide, progress, state);
+        return ready.Concat(Enumerable.Range(0, guide.Steps.Count)
+                .Where(i => WaitReason(guide.Steps[i], progress, state) is not ("" or "done"))
+                .OrderBy(i => guide.Steps[i].Priority > 0 ? guide.Steps[i].Priority : int.MaxValue).ThenBy(i => i))
+            .ToList();
+    }
+
+    // The item id Ctrl+Down (+1) or Ctrl+Up (-1) moves to from the current one, wrapping around; "" when there is none.
+    public static string Step(Guide guide, Progress progress, GuideState state, int direction)
+    {
+        var browse = Browse(guide, progress, state);
+        if (browse.Count == 0) return "";
+        int at = browse.IndexOf(Current(guide, progress, state));
+        int next = at < 0 ? (direction > 0 ? 0 : browse.Count - 1) : ((at + direction) % browse.Count + browse.Count) % browse.Count;
+        return guide.Steps[browse[next]].Id;
     }
 
     public static List<int> ReadyOrder(Guide guide, Progress progress, GuideState state) =>
