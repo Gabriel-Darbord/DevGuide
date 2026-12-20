@@ -1,0 +1,368 @@
+using System.Collections.Concurrent;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using ImGuiNET;
+using SharpPluginLoader.Core;
+
+namespace DevGuide;
+
+// An in-game checklist for testing mods with Claude without leaving the game.
+// Claude writes guide.json in the guide folder; this window shows the steps,
+// the hunter answers with keys or buttons, and every answer goes to
+// events.log (and progress.json), which Claude and the workspace watcher read.
+// Steps may finish by themselves (a menu opens, a quest starts or ends) and
+// may draw a frame over part of the screen. Reads the game (menus on screen),
+// never writes it. Settings: %APPDATA%\DevGuide\settings.json.
+public sealed class Plugin : IPlugin
+{
+    public string Name => "DevGuide";
+    public string Author => "DevGuide";
+    private static readonly string Version = typeof(Plugin).Assembly.GetName().Version!.ToString(3);
+
+    private static readonly Vector4 Accent = new(.95f, .62f, .25f, 1), Dim = new(.62f, .64f, .70f, 1), Faint = new(.45f, .47f, .52f, 1),
+        OnColor = new(.45f, .88f, .50f, 1), ValueColor = new(.93f, .93f, .96f, 1);
+    private static readonly string SettingsPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DevGuide", "settings.json");
+
+    private sealed record View(string Title, string Message, string Status, Step? Step, int Index, int Count, (string Mark, string Text, bool Current)[] Lines,
+        string Error, string Menus, bool Fresh, bool AllDone);
+
+    private readonly object _settingsGate = new();
+    private readonly GuideMenus _menus = new();
+    private readonly FreeCursor _cursor = new();
+    private readonly ConcurrentQueue<(string Kind, string Answer)> _actions = new();
+    private readonly Dictionary<int, bool> _keys = new();
+    private Settings _settings = new();
+    private volatile View? _view;
+    private volatile bool _visible = true, _resetWindow;
+    private Guide _guide = new();
+    private Progress _progress = new();
+    private DateTime _guideTime;
+    private string _error = "";
+    private long _nextPoll, _freshUntil;
+    private volatile bool _inQuest;
+    private bool _wasInQuest;
+    private string _note = "", _folderEdit = "";
+
+    public void OnLoad()
+    {
+        try
+        {
+            if (File.Exists(SettingsPath) && JsonSerializer.Deserialize<Settings>(File.ReadAllText(SettingsPath)) is { } loaded)
+                _settings = GuideRules.Sanitize(loaded);
+        }
+        catch (Exception error) { Log.Error($"[DevGuide] Settings not read, using defaults: {error.Message}"); }
+        _visible = _settings.Visible;
+        _folderEdit = _settings.Folder;
+        Log.Info($"[DevGuide] {Version} loaded, guide folder {_settings.Folder}.");
+    }
+
+    public void OnUnload() { }
+    public void OnQuestEnter(int questId) => _inQuest = true;
+    public void OnQuestLeave(int questId) => _inQuest = false;
+
+    // ------------------------------------------------------------ game thread
+    public void OnUpdate(float deltaTime)
+    {
+        try
+        {
+            bool focused = GameFocused();
+            _cursor.Poll(focused);
+            if (focused) ReadKeys();
+            long now = Environment.TickCount64;
+            if (now >= _nextPoll)
+            {
+                _nextPoll = now + 250;
+                PollGuide();
+                try { _menus.Update(); } catch (Exception error) { Log.Error($"[DevGuide] Menus not read: {error.Message}"); }
+                AutoFinish();
+            }
+            while (_actions.TryDequeue(out var action)) Act(action.Kind, action.Answer);
+            Publish();
+        }
+        catch (Exception error) { _error = error.Message; Log.Error($"[DevGuide] {error}"); }
+    }
+
+    private void ReadKeys()
+    {
+        bool ctrl = Down(0x11);
+        if (Pressed(0x2D) && ctrl) SetVisible(!_visible);           // Ctrl+Insert
+        if (!ctrl) { for (int k = 0x31; k <= 0x39; k++) Pressed(k); Pressed(0x27); Pressed(0x25); Pressed(0x28); return; }
+        if (Pressed(0x27)) Act("done", "");                         // Ctrl+Right (Enter would open the chat)
+        if (Pressed(0x25)) Act("back", "");                         // Ctrl+Left
+        if (Pressed(0x28)) Act("problem", "");                      // Ctrl+Down
+        for (int k = 0x31; k <= 0x39; k++)                          // Ctrl+1..9 (top row; AZERTY gives the same keys)
+            if (Pressed(k)) Act("choice", (k - 0x30).ToString());
+    }
+
+    private bool Pressed(int key)
+    {
+        bool down = Down(key), was = _keys.GetValueOrDefault(key);
+        _keys[key] = down;
+        return down && !was;
+    }
+
+    private void PollGuide()
+    {
+        var folder = _settings.Folder;
+        var path = Path.Combine(folder, "guide.json");
+        if (!File.Exists(path)) { _error = Directory.Exists(folder) ? "" : $"Guide folder not found: {folder}"; return; }
+        var time = File.GetLastWriteTimeUtc(path);
+        if (time == _guideTime) return;
+        Guide guide;
+        try { guide = GuideRules.Parse(File.ReadAllText(path)); }
+        catch (IOException) { return; }                              // being written: next poll
+        catch (Exception error) { _guideTime = time; _error = $"guide.json not read: {error.Message}"; return; }
+        _guideTime = time; _error = "";
+        bool newGuide = guide.Id != _guide.Id;
+        _guide = guide;
+        if (newGuide)
+        {
+            _progress = ReadProgress(guide.Id);
+            Event("", "loaded", guide.Title);
+        }
+        _freshUntil = Environment.TickCount64 + 8000;
+        if (!_visible) _visible = true;
+    }
+
+    private Progress ReadProgress(string guideId)
+    {
+        try
+        {
+            var path = Path.Combine(_settings.Folder, "progress.json");
+            if (File.Exists(path) && JsonSerializer.Deserialize<Progress>(File.ReadAllText(path), GuideRules.Json) is { } p && p.GuideId == guideId) return p;
+        }
+        catch (Exception error) { Log.Error($"[DevGuide] progress.json not read: {error.Message}"); }
+        return new Progress { GuideId = guideId };
+    }
+
+    private void AutoFinish()
+    {
+        int index = GuideRules.Current(_guide, _progress);
+        bool inQuest = _inQuest;
+        if (index >= 0)
+        {
+            var step = _guide.Steps[index];
+            if (GuideRules.MenuMatches(step, _menus.Shown)) Answer(step, "auto", "menu " + step.Menu);
+            else if (GuideRules.QuestMatches(step, inQuest, _wasInQuest)) Answer(step, "auto", inQuest ? "quest started" : "quest ended");
+        }
+        _wasInQuest = inQuest;
+    }
+
+    private void Act(string kind, string answer)
+    {
+        int index = GuideRules.Current(_guide, _progress);
+        var step = index >= 0 ? _guide.Steps[index] : null;
+        switch (kind)
+        {
+            case "done" when step is not null && step.Choices.Length == 0: Answer(step, "done", ""); break;
+            case "choice" when step is not null && int.TryParse(answer, out var n) && n >= 1 && n <= step.Choices.Length: Answer(step, "choice", step.Choices[n - 1]); break;
+            case "problem" when step is not null: Answer(step, "problem", answer); break;
+            case "back":
+                if (GuideRules.Back(_progress) is { } id) { SaveProgress(); Event(id, "back", ""); }
+                break;
+            case "note" when answer.Trim().Length > 0: Event(step?.Id ?? "", "note", answer.Trim()); break;
+        }
+    }
+
+    private void Answer(Step step, string state, string answer)
+    {
+        GuideRules.Answer(_progress, step.Id, state, answer, DateTime.Now);
+        SaveProgress();
+        Event(step.Id, state, answer);
+        if (GuideRules.Current(_guide, _progress) < 0) Event("", "finished", "");
+    }
+
+    private void SaveProgress()
+    {
+        try
+        {
+            var path = Path.Combine(_settings.Folder, "progress.json");
+            File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(_progress, GuideRules.Json));
+            File.Move(path + ".tmp", path, true);
+        }
+        catch (Exception error) { _error = $"progress not saved: {error.Message}"; }
+    }
+
+    private void Event(string stepId, string kind, string answer)
+    {
+        try
+        {
+            var line = GuideRules.EventLine(DateTime.Now, _guide.Id, stepId, kind, answer, string.Join(",", _menus.Shown), _inQuest);
+            File.AppendAllText(Path.Combine(_settings.Folder, "events.log"), line + Environment.NewLine);
+        }
+        catch (Exception error) { _error = $"event not written: {error.Message}"; }
+    }
+
+    private void Publish()
+    {
+        int index = GuideRules.Current(_guide, _progress);
+        var lines = _guide.Steps.Select((s, i) =>
+        {
+            var r = _progress.Steps.GetValueOrDefault(s.Id);
+            string mark = r is null ? (i == index ? ">" : " ") : r.State == "problem" ? "!" : "x";
+            string text = r is { Answer.Length: > 0 } ? $"{s.Text}  ({r.Answer})" : s.Text;
+            return (mark, text, i == index);
+        }).ToArray();
+        _view = new View(_guide.Title, _guide.Message, _guide.Status, index >= 0 ? _guide.Steps[index] : null, index, _guide.Steps.Count, lines,
+            _error.Length > 0 ? _error : _menus.Error, string.Join(", ", _menus.Shown), Environment.TickCount64 < _freshUntil,
+            _guide.Steps.Count > 0 && index < 0);
+    }
+
+    // ------------------------------------------------------------ render thread
+    public void OnImGuiFreeRender()
+    {
+        _cursor.Render();
+        var view = _view;
+        if (view is null || !_visible) return;
+        var settings = _settings;
+        var viewport = ImGui.GetMainViewport();
+
+        if (view.Step is { Highlight.Length: 4 } lit)
+        {
+            var h = lit.Highlight;
+            var min = viewport.Pos + new Vector2(h[0], h[1]) * viewport.Size;
+            var max = min + new Vector2(h[2], h[3]) * viewport.Size;
+            float pulse = .55f + .45f * MathF.Sin((float)ImGui.GetTime() * 5);
+            var draw = ImGui.GetForegroundDrawList();
+            draw.AddRect(min, max, ImGui.GetColorU32(new Vector4(Accent.X, Accent.Y, Accent.Z, pulse)), 6, ImDrawFlags.None, 4);
+            if (lit.HighlightLabel.Length > 0) draw.AddText(min + new Vector2(4, -22), ImGui.GetColorU32(Accent), lit.HighlightLabel);
+        }
+
+        var position = settings.X < 0 ? new Vector2(viewport.Pos.X + viewport.Size.X - 520, viewport.Pos.Y + settings.Y) : new Vector2(settings.X, settings.Y);
+        ImGui.SetNextWindowPos(position, _resetWindow ? ImGuiCond.Always : ImGuiCond.FirstUseEver);
+        _resetWindow = false;
+        ImGui.SetNextWindowSizeConstraints(new Vector2(380, 0), new Vector2(500, viewport.Size.Y * .8f));
+        ImGui.SetNextWindowBgAlpha(settings.Background);
+        ImGui.PushStyleVar(ImGuiStyleVar.Alpha, settings.Content);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 8);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 1);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(12, 8));
+        ImGui.PushStyleColor(ImGuiCol.WindowBg, new Vector4(.06f, .065f, .08f, 1));
+        ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(Accent.X, Accent.Y, Accent.Z, view.Fresh ? .9f : .35f * settings.Background + .1f));
+        ImGui.PushStyleColor(ImGuiCol.TitleBg, new Vector4(.16f, .11f, .06f, settings.Background));
+        ImGui.PushStyleColor(ImGuiCol.TitleBgActive, new Vector4(.24f, .15f, .07f, settings.Background));
+        ImGui.PushStyleColor(ImGuiCol.Text, ValueColor);
+
+        var open = true;
+        var title = view.Title.Length > 0 ? $"Guide: {view.Title}" : "Guide";
+        if (ImGui.Begin(title + "###DevGuideWindow", ref open, ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.AlwaysAutoResize |
+            ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoSavedSettings))
+        {
+            ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + 470);
+            if (view.Fresh) ImGui.TextColored(Accent, "New from Claude");
+            if (view.Error.Length > 0) ImGui.TextColored(Accent, view.Error);
+            if (view.Message.Length > 0) ImGui.TextColored(Dim, view.Message);
+
+            if (view.Step is { } step)
+            {
+                ImGui.Dummy(new Vector2(0, 2));
+                ImGui.TextColored(Accent, $"Step {view.Index + 1} of {view.Count}");
+                ImGui.SetWindowFontScale(1.25f);
+                ImGui.TextWrapped(step.Text);
+                ImGui.SetWindowFontScale(1);
+                if (step.Detail.Length > 0) ImGui.TextColored(Dim, step.Detail);
+                if (step.Menu.Length > 0) ImGui.TextColored(Faint, $"Ticks itself when the menu \"{step.Menu}\" opens.");
+                if (step.InQuest is { } q) ImGui.TextColored(Faint, q ? "Ticks itself when a quest starts." : "Ticks itself when you are back from the quest.");
+                ImGui.Dummy(new Vector2(0, 2));
+                if (step.Choices.Length > 0)
+                {
+                    for (int i = 0; i < step.Choices.Length; i++)
+                    {
+                        if (ImGui.Button($"{i + 1}  {step.Choices[i]}##choice{i}")) _actions.Enqueue(("choice", (i + 1).ToString()));
+                        if (i + 1 < step.Choices.Length && ImGui.GetItemRectMax().X < ImGui.GetWindowPos().X + 380) ImGui.SameLine();
+                    }
+                }
+                else if (ImGui.Button("Done##done")) _actions.Enqueue(("done", ""));
+                ImGui.SameLine();
+                if (ImGui.Button("Problem##problem")) _actions.Enqueue(("problem", ""));
+                ImGui.SameLine();
+                if (ImGui.SmallButton("Back##back")) _actions.Enqueue(("back", ""));
+                ImGui.TextColored(Faint, step.Choices.Length > 0 ? "Ctrl+1..9 answer   Ctrl+Down problem   Ctrl+Left back" : "Ctrl+Right done   Ctrl+Down problem   Ctrl+Left back");
+            }
+            else if (view.AllDone)
+            {
+                ImGui.TextColored(OnColor, "All steps done. Claude has been told.");
+                if (view.Status.Length > 0) ImGui.TextColored(Dim, view.Status);
+                ImGui.TextColored(Faint, "Ctrl+Left goes back one step.");
+            }
+            else ImGui.TextColored(Dim, view.Status.Length > 0 ? view.Status : "No steps yet.");
+
+            if (view.Lines.Length > 1 && ImGui.TreeNode($"All steps ({view.Lines.Count(l => l.Mark is "x" or "!")}/{view.Lines.Length})###DevGuideSteps"))
+            {
+                foreach (var (mark, text, current) in view.Lines)
+                    ImGui.TextColored(current ? ValueColor : mark == "!" ? Accent : mark == "x" ? OnColor : Faint, $"[{mark}] {text}");
+                ImGui.TreePop();
+            }
+            if (view.Menus.Length > 0) ImGui.TextColored(Faint, "Menus on screen: " + view.Menus);
+            ImGui.TextColored(Faint, "Ctrl+Insert hides   hold < for the mouse   F9: message to Claude");
+            ImGui.PopTextWrapPos();
+
+            var now = ImGui.GetWindowPos();
+            if (!ImGui.IsMouseDown(ImGuiMouseButton.Left) && Vector2.Distance(now, position) > 1)
+            {
+                settings.X = now.X; settings.Y = now.Y;
+                SaveSettings();
+            }
+        }
+        ImGui.End();
+        ImGui.PopStyleColor(5);
+        ImGui.PopStyleVar(4);
+        if (!open) SetVisible(false);
+    }
+
+    // Section in SharpPluginLoader's F9 menu.
+    public void OnImGuiRender()
+    {
+        var settings = _settings;
+        if (!ImGui.CollapsingHeader($"Guide (DevGuide {Version})##DevGuide", ImGuiTreeNodeFlags.DefaultOpen)) return;
+
+        ImGui.TextColored(Dim, "Message to Claude (goes to events.log):");
+        ImGui.InputTextMultiline("##DevGuideNote", ref _note, 2000, new Vector2(440, 60));
+        if (ImGui.Button("Send##DevGuideNote") && _note.Trim().Length > 0) { _actions.Enqueue(("note", _note)); _note = ""; }
+
+        if (ImGui.TreeNode("Window##DevGuide"))
+        {
+            bool visible = _visible;
+            if (ImGui.Checkbox("Show the guide window (Ctrl+Insert)##DevGuide", ref visible)) SetVisible(visible);
+            float background = settings.Background, content = settings.Content;
+            ImGui.SetNextItemWidth(220);
+            if (Slider.Float("Background##DevGuide", ref background, 0, 1, "%.2f", .85f)) settings.Background = background;
+            bool done = Slider.Done;
+            ImGui.SetNextItemWidth(220);
+            if (Slider.Float("Text##DevGuide", ref content, GuideRules.MinContent, 1, "%.2f", 1)) settings.Content = content;
+            done |= Slider.Done;
+            if (ImGui.Button("Reset position##DevGuide")) { settings.X = -1; settings.Y = 80; _resetWindow = true; done = true; }
+            ImGui.SetNextItemWidth(440);
+            ImGui.InputText("##DevGuideFolder", ref _folderEdit, 400);
+            ImGui.SameLine();
+            if (ImGui.Button("Use folder##DevGuide") && _folderEdit.Trim().Length > 0) { settings.Folder = _folderEdit.Trim(); done = true; }
+            ImGui.TextColored(Faint, Slider.Hint);
+            if (done) SaveSettings();
+            ImGui.TreePop();
+        }
+    }
+
+    private void SetVisible(bool visible) { _visible = visible; _settings.Visible = visible; SaveSettings(); }
+
+    private void SaveSettings()
+    {
+        lock (_settingsGate)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
+                File.WriteAllText(SettingsPath + ".tmp", JsonSerializer.Serialize(_settings, new JsonSerializerOptions { WriteIndented = true }));
+                File.Move(SettingsPath + ".tmp", SettingsPath, true);
+            }
+            catch (Exception error) { Log.Error($"[DevGuide] Settings not saved: {error.Message}"); }
+        }
+    }
+
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window, out uint processId);
+    private static bool Down(int key) => (GetAsyncKeyState(key) & 0x8000) != 0;
+    private static bool GameFocused() { GetWindowThreadProcessId(GetForegroundWindow(), out var pid); return pid == Environment.ProcessId; }
+}

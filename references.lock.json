@@ -1,0 +1,20 @@
+{
+  "note": "No code is copied from other projects. FreeCursor.cs and Slider.cs are our own, shared with HunterTools and MenuTools. The game layout used (sUnit move lines, unit flags) was read from the running game and SharpPluginLoader's wrappers at the commit below.",
+  "repositories": [
+    {
+      "name": "SharpPluginLoader",
+      "url": "https://github.com/Fexty12573/SharpPluginLoader",
+      "commit": "c60337d",
+      "use": "SingletonManager, MtObject.GetDti, MoveLine layout, plugin events"
+    }
+  ],
+  "vendor": {
+    "note": "vendor/spl-2.0.0 holds compile-time references only (not shipped). SharpPluginLoader.Core.dll is the SPL 2.0.0 release Core; the other three are extracted from that release's Loader/Default.bin.",
+    "sha256": {
+      "SharpPluginLoader.Core.dll": "de764f893832e0e7b35e239ee20f3bcf14e1f8c9fd3e516a653a9d6ff20bb3c8",
+      "ImGui.NET.dll": "5c5629d17e9587f4166f1b22c54a76a3317df408fa7306f25e0fd5314e737d93",
+      "Reloaded.Hooks.dll": "7aa8c77120836a107ba74652b68eadd280746aceda3c0521d82fd488a250ab52",
+      "Reloaded.Hooks.Definitions.dll": "11dc86b9d2cfd485bf47623bee312dca1c14be8fa76c4651c8eaa145a8cd43e6"
+    }
+  }
+}
