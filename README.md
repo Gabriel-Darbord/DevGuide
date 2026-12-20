@@ -12,6 +12,11 @@ without switching apps.
   problem (Claude will look), **Ctrl+Left** back one step. Or hold **<** for
   the mouse and click the buttons.
 - Some steps tick themselves when a menu opens or a quest starts or ends.
+- A guide can be a prioritized list instead of fixed steps: items wait until
+  they are ready (after some quests, after a game restart) and the window
+  shows the most important ready one. **Ctrl+Up** goes to the next ready
+  item; "Not now" brings an item back after the next quest; a banner says
+  when a quest makes items ready.
 - **Ctrl+Insert** hides or shows the window; it comes back by itself when
   Claude sends new steps (the border lights up, "New from Claude").
 - F9 menu, section "Guide": write a message to Claude, window opacity and
@@ -41,6 +46,16 @@ Default `%USERPROFILE%\AgentWorkspace\MonsterHunterWorld-Mods\tools\guide`
   `menu` ticks the step when a menu whose class contains that text is on
   screen; `inQuest` when a quest starts (true) or ends (false);
   `highlight` is x, y, width, height as fractions of the screen.
+
+  List items (0.3.0; any of these makes the guide a list):
+  `priority` (lower first; unset items after, in file order),
+  `afterQuests` (ready once that many quests have ended since the guide was
+  loaded), `every` (ready again that many quests after each answer),
+  `afterRestart` (ready once the game was started after guide.json was
+  written), `focusMenu` (comes first while that menu is on screen). In a
+  list, an answer starting with "Not now" puts the item back after the next
+  quest. DevGuide counts quests in `progress.json` and writes a `quest-end`
+  event (with the items it made ready) to `events.log`.
   A new `id` starts a new checklist; the same id keeps the answers.
 - `progress.json`, kept by the mod: the answers for the current guide.
 - `events.log`, appended by the mod: one JSON line per answer, note, back,
@@ -60,7 +75,11 @@ runs the offline checks and stages
 
 ## Status
 
-- 0.2.0 (2026-12-20, in progress, not released): "From Claude at HH:MM (N min ago)" in the window, earlier messages kept; a banner at the top of the screen and a sound when Claude sends something, even with the window hidden (F9 > Guide > Window to turn them off). Not tried in game.
+- 0.3.0 (2026-12-20, not tried in game): prioritized lists (the user's ask:
+  chores come back on their own schedules, Argosy in 6 days, Safari in 1,
+  botany daily), see above. Ordered guides work as before.
+
+- 0.2.0 (2026-12-20, installed 2026-12-20: banner and timestamp work): "From Claude at HH:MM (N min ago)" in the window, earlier messages kept; a banner at the top of the screen and a sound when Claude sends something, even with the window hidden (F9 > Guide > Window to turn them off). Not tried in game.
 
 - 0.1.0 (2026-12-20): window, keys, answers, auto-ticks (menu, quest), screen
   frame, F9 message box. Installed and working in game (2026-12-20).

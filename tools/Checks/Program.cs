@@ -30,6 +30,31 @@ Require(GuideRules.Back(p) == "a" && GuideRules.Back(p) is null, "Back to the st
 foreach (var s in guide.Steps) GuideRules.Answer(p, s.Id, "done", "", DateTime.Now);
 Require(GuideRules.Current(guide, p) == -1, "All done");
 
+// 0.3.0 prioritized list
+var list = GuideRules.Parse("""{"id":"l","steps":[{"id":"argosy","text":"Argosy","afterQuests":6,"priority":3},{"id":"safari","text":"Safari","afterQuests":1,"priority":2},{"id":"botany","text":"Botany","every":1,"priority":4},{"id":"poogie","text":"Poogie","afterRestart":true,"priority":1},{"id":"plant","text":"Plant menu","focusMenu":"Plant"}]}""");
+var lp = new Progress { GuideId = "l" };
+var cold = new GuideState(false, [], 0);
+Require(GuideRules.ReadyOrder(list, lp, cold).SequenceEqual([2, 4]) && GuideRules.Current(list, lp, cold) == 2, "Only ready items, by priority then file order");
+Require(GuideRules.Current(list, lp, new GuideState(true, [], 0)) == 3, "AfterRestart item ready after a restart, first by priority");
+Require(GuideRules.Current(list, lp, new GuideState(false, ["Plant"], 0)) == 4, "FocusMenu item first while its menu is shown");
+Require(GuideRules.Current(list, lp, new GuideState(false, [], 1)) == 4 && GuideRules.Current(list, lp, new GuideState(false, [], 2)) == 2, "Ctrl+Up cycles ready items");
+Require(GuideRules.WaitReason(list.Steps[0], lp, cold) == "in 6 quests" && GuideRules.WaitReason(list.Steps[3], lp, cold) == "after a game restart", "Wait reasons");
+GuideRules.Answer(lp, "botany", "choice", "Works", DateTime.Now);
+Require(GuideRules.WaitReason(list.Steps[2], lp, cold) == "again in 1 quest" && !GuideRules.Finished(list, lp), "Every: waits after an answer");
+lp.Quests = 1;
+Require(GuideRules.ReadyOrder(list, lp, cold).SequenceEqual([1, 2, 4]), "After a quest: safari ready, botany back");
+lp.Quests = 6;
+Require(GuideRules.WaitReason(list.Steps[0], lp, cold) == "", "Argosy ready after 6 quests");
+foreach (var st in list.Steps) GuideRules.Answer(lp, st.Id, "done", "", DateTime.Now);
+Require(!GuideRules.Finished(list, lp) && GuideRules.Current(list, lp, new GuideState(true, [], 0)) == -1, "A repeating item never finishes the list");
+Require(GuideRules.Finished(guide, p), "An ordered guide finishes");
+var lp2 = new Progress { GuideId = "l" };
+Require(GuideRules.Postpones(list, "Not now") && !GuideRules.Postpones(guide, "Not now") && !GuideRules.Postpones(list, "Works: done"), "Not now postpones in lists only");
+GuideRules.Answer(lp2, "plant", "later", "Not now", DateTime.Now);
+Require(GuideRules.WaitReason(list.Steps[4], lp2, cold) == "again in 1 quest", "Not now: back after the next quest");
+lp2.Quests = 1;
+Require(GuideRules.WaitReason(list.Steps[4], lp2, cold) == "", "Not now: ready again after a quest");
+
 Require(GuideRules.MenuMatches(guide.Steps[0], ["QuestSelect", "ArgosyTrade"]) && !GuideRules.MenuMatches(guide.Steps[0], ["QuestSelect"]), "Menu match");
 Require(!GuideRules.MenuMatches(guide.Steps[1], ["Anything"]), "No menu, no match");
 Require(GuideRules.QuestMatches(guide.Steps[3], true, false) && !GuideRules.QuestMatches(guide.Steps[3], true, true) && !GuideRules.QuestMatches(guide.Steps[3], false, true), "Quest match on entering only");

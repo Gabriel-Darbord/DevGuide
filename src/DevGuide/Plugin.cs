@@ -26,7 +26,8 @@ public sealed class Plugin : IPlugin
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DevGuide", "settings.json");
 
     private sealed record View(string Title, string Message, string Status, Step? Step, int Index, int Count, (string Mark, string Text, bool Current)[] Lines,
-        string Error, string Menus, bool Fresh, bool AllDone, DateTime Updated, (DateTime At, string Text)[] Messages);
+        string Error, string Menus, bool Fresh, bool AllDone, DateTime Updated, (DateTime At, string Text)[] Messages,
+        bool List, int ReadyPosition, int Ready, int Waiting, string Next, bool Finished);
 
     private readonly object _settingsGate = new();
     private readonly GuideMenus _menus = new();
@@ -49,6 +50,12 @@ public sealed class Plugin : IPlugin
     private volatile bool _inQuest;
     private bool _wasInQuest;
     private string _note = "", _folderEdit = "";
+    private int _offset;                     // Ctrl+Up: ready items skipped
+    private bool _restarted;                 // the game started after guide.json was written (AfterRestart items)
+    private static readonly DateTime GameStart = System.Diagnostics.Process.GetCurrentProcess().StartTime;
+
+    private GuideState State() => new(_restarted, _menus.Shown, _offset);
+    private int CurrentIndex() => GuideRules.Current(_guide, _progress, State());
 
     public void OnLoad()
     {
@@ -93,7 +100,8 @@ public sealed class Plugin : IPlugin
     {
         bool ctrl = Down(0x11);
         if (Pressed(0x2D) && ctrl) SetVisible(!_visible);           // Ctrl+Insert
-        if (!ctrl) { for (int k = 0x31; k <= 0x39; k++) Pressed(k); Pressed(0x27); Pressed(0x25); Pressed(0x28); return; }
+        if (!ctrl) { for (int k = 0x31; k <= 0x39; k++) Pressed(k); Pressed(0x27); Pressed(0x25); Pressed(0x28); Pressed(0x26); return; }
+        if (Pressed(0x26)) Act("next", "");                         // Ctrl+Up: the next ready item
         if (Pressed(0x27)) Act("done", "");                         // Ctrl+Right (Enter would open the chat)
         if (Pressed(0x25)) Act("back", "");                         // Ctrl+Left
         if (Pressed(0x28)) Act("problem", "");                      // Ctrl+Down
@@ -131,8 +139,10 @@ public sealed class Plugin : IPlugin
             if (_messages.Count > 8) _messages.RemoveAt(0);
         }
         _guide = guide;
+        _restarted = written < GameStart;
         if (newGuide)
         {
+            _offset = 0;
             _progress = ReadProgress(guide.Id);
             Event("", "loaded", guide.Title);
         }
@@ -161,8 +171,9 @@ public sealed class Plugin : IPlugin
 
     private void AutoFinish()
     {
-        int index = GuideRules.Current(_guide, _progress);
         bool inQuest = _inQuest;
+        if (_wasInQuest && !inQuest && _guide.Steps.Count > 0) QuestEnded();
+        int index = CurrentIndex();
         if (index >= 0)
         {
             var step = _guide.Steps[index];
@@ -172,15 +183,37 @@ public sealed class Plugin : IPlugin
         _wasInQuest = inQuest;
     }
 
+    // A quest ended: counted for AfterQuests and Every; items it makes ready are announced.
+    private void QuestEnded()
+    {
+        var before = GuideRules.ReadyOrder(_guide, _progress, State()).ToHashSet();
+        _progress.Quests++;
+        SaveProgress();
+        var now = GuideRules.ReadyOrder(_guide, _progress, State()).Where(i => !before.Contains(i)).Select(i => _guide.Steps[i].Text).ToList();
+        Event("", "quest-end", $"{_progress.Quests} quests" + (now.Count > 0 ? "; ready: " + string.Join(" | ", now) : ""));
+        if (now.Count == 0) return;
+        _offset = 0;
+        if (!_visible) _visible = true;
+        if (_settings.Banner)
+        {
+            _banner = now.Count == 1 ? $"Ready now: {now[0]}" : $"{now.Count} items ready now: {string.Join(", ", now)}";
+            _bannerAt = DateTime.Now;
+            _bannerUntil = Environment.TickCount64 + 10000;
+        }
+        if (_settings.Sound) MessageBeep(0x40);
+    }
+
     private void Act(string kind, string answer)
     {
-        int index = GuideRules.Current(_guide, _progress);
+        int index = CurrentIndex();
         var step = index >= 0 ? _guide.Steps[index] : null;
         switch (kind)
         {
             case "done" when step is not null && step.Choices.Length == 0: Answer(step, "done", ""); break;
-            case "choice" when step is not null && int.TryParse(answer, out var n) && n >= 1 && n <= step.Choices.Length: Answer(step, "choice", step.Choices[n - 1]); break;
+            case "choice" when step is not null && int.TryParse(answer, out var n) && n >= 1 && n <= step.Choices.Length:
+                Answer(step, GuideRules.Postpones(_guide, step.Choices[n - 1]) ? "later" : "choice", step.Choices[n - 1]); break;
             case "problem" when step is not null: Answer(step, "problem", answer); break;
+            case "next": _offset++; break;
             case "back":
                 if (GuideRules.Back(_progress) is { } id) { SaveProgress(); Event(id, "back", ""); }
                 break;
@@ -193,7 +226,8 @@ public sealed class Plugin : IPlugin
         GuideRules.Answer(_progress, step.Id, state, answer, DateTime.Now);
         SaveProgress();
         Event(step.Id, state, answer);
-        if (GuideRules.Current(_guide, _progress) < 0) Event("", "finished", "");
+        _offset = 0;
+        if (CurrentIndex() < 0) Event("", GuideRules.Finished(_guide, _progress) ? "finished" : "waiting", "");
     }
 
     private void SaveProgress()
@@ -219,17 +253,30 @@ public sealed class Plugin : IPlugin
 
     private void Publish()
     {
-        int index = GuideRules.Current(_guide, _progress);
-        var lines = _guide.Steps.Select((s, i) =>
+        var state = State();
+        int index = GuideRules.Current(_guide, _progress, state);
+        var ready = GuideRules.ReadyOrder(_guide, _progress, state);
+        var reasons = _guide.Steps.Select(s => GuideRules.WaitReason(s, _progress, state)).ToArray();
+        bool list = GuideRules.IsList(_guide);
+        // Ready items first (in their order), then waiting ones, then done ones.
+        var order = ready.Concat(Enumerable.Range(0, _guide.Steps.Count).Where(i => reasons[i] is not ("" or "done")))
+            .Concat(Enumerable.Range(0, _guide.Steps.Count).Where(i => reasons[i] == "done"));
+        var lines = (list ? order : Enumerable.Range(0, _guide.Steps.Count)).Select(i =>
         {
+            var s = _guide.Steps[i];
             var r = _progress.Steps.GetValueOrDefault(s.Id);
-            string mark = r is null ? (i == index ? ">" : " ") : r.State == "problem" ? "!" : "x";
-            string text = r is { Answer.Length: > 0 } ? $"{s.Text}  ({r.Answer})" : s.Text;
+            string reason = reasons[i];
+            string mark = i == index ? ">" : reason == "" ? "o" : reason != "done" ? "-" : r?.State == "problem" ? "!" : "x";
+            string text = s.Text + (r is { Answer.Length: > 0 } ? $"  ({r.Answer})" : "") + (reason is not ("" or "done") ? $"  [{reason}]" : "");
             return (mark, text, i == index);
         }).ToArray();
+        int waiting = reasons.Count(r => r is not ("" or "done"));
+        var next = Enumerable.Range(0, _guide.Steps.Count).Where(i => reasons[i] is not ("" or "done"))
+            .Select(i => $"{_guide.Steps[i].Text} ({reasons[i]})").FirstOrDefault() ?? "";
         _view = new View(_guide.Title, _guide.Message, _guide.Status, index >= 0 ? _guide.Steps[index] : null, index, _guide.Steps.Count, lines,
             _error.Length > 0 ? _error : _menus.Error, string.Join(", ", _menus.Shown), Environment.TickCount64 < _freshUntil,
-            _guide.Steps.Count > 0 && index < 0, _updated, _messages.ToArray());
+            _guide.Steps.Count > 0 && index < 0, _updated, _messages.ToArray(),
+            list, ready.IndexOf(index), ready.Count, waiting, next, GuideRules.Finished(_guide, _progress));
     }
 
     // ------------------------------------------------------------ render thread
@@ -282,13 +329,16 @@ public sealed class Plugin : IPlugin
             if (view.Step is { } step)
             {
                 ImGui.Dummy(new Vector2(0, 2));
-                ImGui.TextColored(Accent, $"Step {view.Index + 1} of {view.Count}");
+                ImGui.TextColored(Accent, view.List
+                    ? $"Ready: {view.ReadyPosition + 1} of {view.Ready}" + (view.Waiting > 0 ? $"   ({view.Waiting} waiting)" : "")
+                    : $"Step {view.Index + 1} of {view.Count}");
                 ImGui.SetWindowFontScale(1.25f);
                 ImGui.TextWrapped(step.Text);
                 ImGui.SetWindowFontScale(1);
                 if (step.Detail.Length > 0) ImGui.TextColored(Dim, step.Detail);
                 if (step.Menu.Length > 0) ImGui.TextColored(Faint, $"Ticks itself when the menu \"{step.Menu}\" opens.");
                 if (step.InQuest is { } q) ImGui.TextColored(Faint, q ? "Ticks itself when a quest starts." : "Ticks itself when you are back from the quest.");
+                if (step.Every > 0) ImGui.TextColored(Faint, $"Comes back {GuideRules.Quests(step.Every)} after each answer.");
                 ImGui.Dummy(new Vector2(0, 2));
                 if (step.Choices.Length > 0)
                 {
@@ -303,7 +353,15 @@ public sealed class Plugin : IPlugin
                 if (ImGui.Button("Problem##problem")) _actions.Enqueue(("problem", ""));
                 ImGui.SameLine();
                 if (ImGui.SmallButton("Back##back")) _actions.Enqueue(("back", ""));
-                ImGui.TextColored(Faint, step.Choices.Length > 0 ? "Ctrl+1..9 answer   Ctrl+Down problem   Ctrl+Left back" : "Ctrl+Right done   Ctrl+Down problem   Ctrl+Left back");
+                if (view.Ready > 1) { ImGui.SameLine(); if (ImGui.SmallButton("Next item##next")) _actions.Enqueue(("next", "")); }
+                ImGui.TextColored(Faint, (step.Choices.Length > 0 ? "Ctrl+1..9 answer   Ctrl+Down problem   Ctrl+Left back" : "Ctrl+Right done   Ctrl+Down problem   Ctrl+Left back")
+                    + (view.Ready > 1 ? "   Ctrl+Up next item" : ""));
+            }
+            else if (view.AllDone && !view.Finished && view.Waiting > 0)
+            {
+                ImGui.TextColored(OnColor, "Nothing to do right now.");
+                ImGui.TextColored(Dim, $"Next: {view.Next}");
+                ImGui.TextColored(Faint, "Ctrl+Left goes back one step.");
             }
             else if (view.AllDone)
             {
@@ -313,10 +371,10 @@ public sealed class Plugin : IPlugin
             }
             else ImGui.TextColored(Dim, view.Status.Length > 0 ? view.Status : "No steps yet.");
 
-            if (view.Lines.Length > 1 && ImGui.TreeNode($"All steps ({view.Lines.Count(l => l.Mark is "x" or "!")}/{view.Lines.Length})###DevGuideSteps"))
+            if (view.Lines.Length > 1 && ImGui.TreeNode((view.List ? $"All items ({view.Ready} ready, {view.Waiting} waiting, {view.Lines.Count(l => l.Mark is "x" or "!")} done)" : $"All steps ({view.Lines.Count(l => l.Mark is "x" or "!")}/{view.Lines.Length})") + "###DevGuideSteps"))
             {
                 foreach (var (mark, text, current) in view.Lines)
-                    ImGui.TextColored(current ? ValueColor : mark == "!" ? Accent : mark == "x" ? OnColor : Faint, $"[{mark}] {text}");
+                    ImGui.TextColored(current ? ValueColor : mark == "!" ? Accent : mark == "x" ? OnColor : mark == "o" ? Dim : Faint, $"[{mark}] {text}");
                 ImGui.TreePop();
             }
             if (view.Messages.Length > 1 && ImGui.TreeNode($"Earlier messages ({view.Messages.Length - 1})###DevGuideMessages"))
