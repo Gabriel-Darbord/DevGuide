@@ -54,8 +54,8 @@ Default `%USERPROFILE%\AgentWorkspace\MonsterHunterWorld-Mods\tools\guide`
   loaded), `every` (ready again that many quests after each answer),
   `afterRestart` (ready once the game was started after guide.json was
   written), `focusMenu` (comes first while that menu is on screen). In a
-  list, an answer starting with "Not now" puts the item back after the next
-  quest. DevGuide counts quests in `progress.json` and writes a `quest-end`
+  list, an answer starting with "Not now", or one listed in the item's
+  `later` (e.g. `["Not back yet"]`), puts the item back after the next quest. DevGuide counts quests in `progress.json` and writes a `quest-end`
   event (with the items it made ready) to `events.log`.
   A new `id` starts a new checklist; the same id keeps the answers.
 - `progress.json`, kept by the mod: the answers for the current guide.

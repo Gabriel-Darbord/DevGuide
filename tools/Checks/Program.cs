@@ -52,6 +52,8 @@ Require(!GuideRules.Finished(list, lp) && GuideRules.Current(list, lp, new Guide
 Require(GuideRules.Current(list, lp, new GuideState(true, [], "argosy")) == -1, "A done item cannot be chosen");
 Require(GuideRules.Finished(guide, p), "An ordered guide finishes");
 var lp2 = new Progress { GuideId = "l" };
+var argosyLater = new Step { Id = "a", Text = "Argosy", Later = ["Not back yet"] };
+Require(GuideRules.Postpones(list, argosyLater, "not back yet") && !GuideRules.Postpones(list, argosyLater, "Works: bought") && !GuideRules.Postpones(guide, argosyLater, "Not back yet"), "Later answers postpone in lists");
 Require(GuideRules.Postpones(list, "Not now") && !GuideRules.Postpones(guide, "Not now") && !GuideRules.Postpones(list, "Works: done"), "Not now postpones in lists only");
 GuideRules.Answer(lp2, "plant", "later", "Not now", DateTime.Now);
 Require(GuideRules.WaitReason(list.Steps[4], lp2, cold) == "again in 1 quest", "Not now: back after the next quest");

@@ -33,6 +33,7 @@ public sealed class Step
     public int Every { get; set; }                  // ready again this many quests after each answer (0: answered once)
     public bool AfterRestart { get; set; }          // ready only once the game was started after guide.json was written
     public string FocusMenu { get; set; } = "";     // while a menu whose class contains this is on screen, this item comes first
+    public string[] Later { get; set; } = [];       // more answers that postpone the item like "Not now" (e.g. "Not back yet")
 }
 
 // What decides which items are ready, besides the answers.
@@ -96,6 +97,7 @@ public static class GuideRules
         {
             var step = guide.Steps[i];
             step.Choices ??= [];
+            step.Later ??= [];
             step.Highlight = ValidHighlight(step.Highlight) ? step.Highlight : [];
             if (string.IsNullOrWhiteSpace(step.Id) || !used.Add(step.Id)) { step.Id = (i + 1).ToString(); used.Add(step.Id); }
         }
@@ -184,6 +186,8 @@ public static class GuideRules
     // In a list, an answer starting with "Not now" postpones the item to after the next quest.
     public static bool IsList(Guide guide) => guide.Steps.Any(s => s.Priority > 0 || s.AfterQuests > 0 || s.Every > 0 || s.AfterRestart || s.FocusMenu.Length > 0);
     public static bool Postpones(Guide guide, string answer) => IsList(guide) && answer.StartsWith("Not now", StringComparison.OrdinalIgnoreCase);
+    public static bool Postpones(Guide guide, Step step, string answer) =>
+        Postpones(guide, answer) || (IsList(guide) && step.Later.Any(l => string.Equals(l, answer, StringComparison.OrdinalIgnoreCase)));
 
     public static Progress Answer(Progress progress, string stepId, string state, string answer, DateTime now)
     {

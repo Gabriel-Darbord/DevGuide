@@ -212,7 +212,7 @@ public sealed class Plugin : IPlugin
         {
             case "done" when step is not null && step.Choices.Length == 0: Answer(step, "done", ""); break;
             case "choice" when step is not null && int.TryParse(answer, out var n) && n >= 1 && n <= step.Choices.Length:
-                Answer(step, GuideRules.Postpones(_guide, step.Choices[n - 1]) ? "later" : "choice", step.Choices[n - 1]); break;
+                Answer(step, GuideRules.Postpones(_guide, step, step.Choices[n - 1]) ? "later" : "choice", step.Choices[n - 1]); break;
             case "problem" when step is not null: Answer(step, "problem", answer); break;
             case "next": _selected = GuideRules.Step(_guide, _progress, State(), 1); break;
             case "previous": _selected = GuideRules.Step(_guide, _progress, State(), -1); break;
