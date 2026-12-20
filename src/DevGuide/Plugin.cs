@@ -26,7 +26,7 @@ public sealed class Plugin : IPlugin
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DevGuide", "settings.json");
 
     private sealed record View(string Title, string Message, string Status, Step? Step, int Index, int Count, (string Mark, string Text, bool Current)[] Lines,
-        string Error, string Menus, bool Fresh, bool AllDone);
+        string Error, string Menus, bool Fresh, bool AllDone, DateTime Updated, (DateTime At, string Text)[] Messages);
 
     private readonly object _settingsGate = new();
     private readonly GuideMenus _menus = new();
@@ -41,6 +41,11 @@ public sealed class Plugin : IPlugin
     private DateTime _guideTime;
     private string _error = "";
     private long _nextPoll, _freshUntil;
+    private DateTime _updated;
+    private readonly List<(DateTime At, string Text)> _messages = [];
+    private volatile string _banner = "";
+    private DateTime _bannerAt;
+    private long _bannerUntil;
     private volatile bool _inQuest;
     private bool _wasInQuest;
     private string _note = "", _folderEdit = "";
@@ -114,16 +119,33 @@ public sealed class Plugin : IPlugin
         try { guide = GuideRules.Parse(File.ReadAllText(path)); }
         catch (IOException) { return; }                              // being written: next poll
         catch (Exception error) { _guideTime = time; _error = $"guide.json not read: {error.Message}"; return; }
+        bool first = _guideTime == default;
         _guideTime = time; _error = "";
         bool newGuide = guide.Id != _guide.Id;
+        var before = _guide;
+        var written = File.GetLastWriteTime(path);
+        _updated = written;
+        if (guide.Message.Length > 0 && (_messages.Count == 0 || _messages[^1].Text != guide.Message))
+        {
+            _messages.Add((written, guide.Message));
+            if (_messages.Count > 8) _messages.RemoveAt(0);
+        }
         _guide = guide;
         if (newGuide)
         {
             _progress = ReadProgress(guide.Id);
             Event("", "loaded", guide.Title);
         }
+        if (first && !GuideRules.Recent(written, DateTime.Now)) return;   // an old guide at game start: no notification
         _freshUntil = Environment.TickCount64 + 8000;
         if (!_visible) _visible = true;
+        if (_settings.Banner)
+        {
+            _banner = GuideRules.Notice(before, guide, _progress.Steps.Count);
+            _bannerAt = written;
+            _bannerUntil = Environment.TickCount64 + 10000;
+        }
+        if (_settings.Sound) MessageBeep(0x40);
     }
 
     private Progress ReadProgress(string guideId)
@@ -207,7 +229,7 @@ public sealed class Plugin : IPlugin
         }).ToArray();
         _view = new View(_guide.Title, _guide.Message, _guide.Status, index >= 0 ? _guide.Steps[index] : null, index, _guide.Steps.Count, lines,
             _error.Length > 0 ? _error : _menus.Error, string.Join(", ", _menus.Shown), Environment.TickCount64 < _freshUntil,
-            _guide.Steps.Count > 0 && index < 0);
+            _guide.Steps.Count > 0 && index < 0, _updated, _messages.ToArray());
     }
 
     // ------------------------------------------------------------ render thread
@@ -215,9 +237,10 @@ public sealed class Plugin : IPlugin
     {
         _cursor.Render();
         var view = _view;
+        var viewport = ImGui.GetMainViewport();
+        if (Environment.TickCount64 < _bannerUntil && _banner is { Length: > 0 } banner) DrawBanner(viewport, banner, _bannerAt);
         if (view is null || !_visible) return;
         var settings = _settings;
-        var viewport = ImGui.GetMainViewport();
 
         if (view.Step is { Highlight.Length: 4 } lit)
         {
@@ -251,7 +274,8 @@ public sealed class Plugin : IPlugin
             ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoSavedSettings))
         {
             ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + 470);
-            if (view.Fresh) ImGui.TextColored(Accent, "New from Claude");
+            if (view.Updated != default)
+                ImGui.TextColored(view.Fresh ? Accent : Faint, $"{(view.Fresh ? "New from Claude" : "From Claude")} at {view.Updated:HH:mm} ({GuideRules.Ago(DateTime.Now - view.Updated)})");
             if (view.Error.Length > 0) ImGui.TextColored(Accent, view.Error);
             if (view.Message.Length > 0) ImGui.TextColored(Dim, view.Message);
 
@@ -295,6 +319,11 @@ public sealed class Plugin : IPlugin
                     ImGui.TextColored(current ? ValueColor : mark == "!" ? Accent : mark == "x" ? OnColor : Faint, $"[{mark}] {text}");
                 ImGui.TreePop();
             }
+            if (view.Messages.Length > 1 && ImGui.TreeNode($"Earlier messages ({view.Messages.Length - 1})###DevGuideMessages"))
+            {
+                foreach (var (at, text) in view.Messages.Reverse().Skip(1)) ImGui.TextColored(Dim, $"{at:HH:mm}  {text}");
+                ImGui.TreePop();
+            }
             if (view.Menus.Length > 0) ImGui.TextColored(Faint, "Menus on screen: " + view.Menus);
             ImGui.TextColored(Faint, "Ctrl+Insert hides   hold < for the mouse   F9: message to Claude");
             ImGui.PopTextWrapPos();
@@ -312,6 +341,30 @@ public sealed class Plugin : IPlugin
         if (!open) SetVisible(false);
     }
 
+    // The notification: a banner at the top centre of the screen, drawn even when the window is hidden; it takes no input.
+    private static void DrawBanner(ImGuiViewportPtr viewport, string text, DateTime at)
+    {
+        ImGui.SetNextWindowPos(new Vector2(viewport.Pos.X + viewport.Size.X / 2, viewport.Pos.Y + 24), ImGuiCond.Always, new Vector2(.5f, 0));
+        ImGui.SetNextWindowBgAlpha(.92f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 8);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 2);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(16, 10));
+        ImGui.PushStyleColor(ImGuiCol.WindowBg, new Vector4(.06f, .065f, .08f, 1));
+        ImGui.PushStyleColor(ImGuiCol.Border, Accent);
+        if (ImGui.Begin("###DevGuideBanner", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoInputs |
+            ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoNav))
+        {
+            ImGui.TextColored(Accent, $"Claude, {at:HH:mm}");
+            ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + 640);
+            ImGui.TextColored(ValueColor, text);
+            ImGui.PopTextWrapPos();
+            ImGui.TextColored(Faint, "Guide window: Ctrl+Insert");
+        }
+        ImGui.End();
+        ImGui.PopStyleColor(2);
+        ImGui.PopStyleVar(3);
+    }
+
     // Section in SharpPluginLoader's F9 menu.
     public void OnImGuiRender()
     {
@@ -326,10 +379,14 @@ public sealed class Plugin : IPlugin
         {
             bool visible = _visible;
             if (ImGui.Checkbox("Show the guide window (Ctrl+Insert)##DevGuide", ref visible)) SetVisible(visible);
+            bool banner = settings.Banner, sound = settings.Sound;
+            bool done = false;
+            if (ImGui.Checkbox("Banner when Claude sends something##DevGuide", ref banner)) { settings.Banner = banner; done = true; }
+            if (ImGui.Checkbox("Sound too##DevGuide", ref sound)) { settings.Sound = sound; done = true; }
             float background = settings.Background, content = settings.Content;
             ImGui.SetNextItemWidth(220);
             if (Slider.Float("Background##DevGuide", ref background, 0, 1, "%.2f", .85f)) settings.Background = background;
-            bool done = Slider.Done;
+            done |= Slider.Done;
             ImGui.SetNextItemWidth(220);
             if (Slider.Float("Text##DevGuide", ref content, GuideRules.MinContent, 1, "%.2f", 1)) settings.Content = content;
             done |= Slider.Done;
@@ -361,6 +418,7 @@ public sealed class Plugin : IPlugin
     }
 
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] private static extern bool MessageBeep(uint type);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window, out uint processId);
     private static bool Down(int key) => (GetAsyncKeyState(key) & 0x8000) != 0;

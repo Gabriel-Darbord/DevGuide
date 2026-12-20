@@ -45,6 +45,8 @@ public sealed class Progress
 public sealed class Settings
 {
     public bool Visible { get; set; } = true;
+    public bool Banner { get; set; } = true;    // a banner at the top of the screen when Claude sends something, even with the window hidden
+    public bool Sound { get; set; } = true;     // and a sound
     public float X { get; set; } = -1;   // < 0: placed at the top right on first use
     public float Y { get; set; } = 80;
     public float Background { get; set; } = .85f;
@@ -122,6 +124,24 @@ public static class GuideRules
     // One line of events.log.
     public static string EventLine(DateTime now, string guideId, string stepId, string kind, string answer, string menus, bool inQuest) =>
         JsonSerializer.Serialize(new { t = now.ToString("s"), guide = guideId, step = stepId, @event = kind, answer, menus, inQuest });
+
+    // "just now", "4 min ago", "1 h 05 ago".
+    public static string Ago(TimeSpan span) =>
+        span.TotalSeconds < 45 ? "just now" : span.TotalMinutes < 60 ? $"{Math.Max(1, (int)Math.Round(span.TotalMinutes))} min ago" : $"{(int)span.TotalHours} h {span.Minutes:00} ago";
+
+    // What the notification says when guide.json changes: the new message, else what changed in the steps.
+    public static string Notice(Guide before, Guide after, int answered)
+    {
+        if (after.Id != before.Id) return after.Message.Length > 0 ? after.Message : $"New checklist: {after.Title}";
+        if (after.Message != before.Message && after.Message.Length > 0) return after.Message;
+        int added = after.Steps.Count(s => before.Steps.All(b => b.Id != s.Id));
+        if (added > 0) return added == 1 ? $"New step: {after.Steps.First(s => before.Steps.All(b => b.Id != s.Id)).Text}" : $"{added} new steps";
+        if (after.Status != before.Status && after.Status.Length > 0 && answered >= after.Steps.Count) return after.Status;
+        return "Steps updated";
+    }
+
+    // At game start an old guide is shown without a notification.
+    public static bool Recent(DateTime written, DateTime now) => now - written < TimeSpan.FromMinutes(3);
 
     public static float StepOpacity(float value, int direction, float min) => Math.Clamp(MathF.Round((value + direction * .1f) * 10) / 10, min, 1);
 

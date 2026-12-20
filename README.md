@@ -60,5 +60,7 @@ runs the offline checks and stages
 
 ## Status
 
+- 0.2.0 (2026-12-20, in progress, not released): "From Claude at HH:MM (N min ago)" in the window, earlier messages kept; a banner at the top of the screen and a sound when Claude sends something, even with the window hidden (F9 > Guide > Window to turn them off). Not tried in game.
+
 - 0.1.0 (2026-12-20): window, keys, answers, auto-ticks (menu, quest), screen
-  frame, F9 message box. Not tried in game.
+  frame, F9 message box. Installed and working in game (2026-12-20).

@@ -36,6 +36,17 @@ Require(GuideRules.QuestMatches(guide.Steps[3], true, false) && !GuideRules.Ques
 
 var line = GuideRules.EventLine(new DateTime(2026, 12, 20, 18, 0, 0), "t1", "a", "done", "x \"y\"", "Argosy", false);
 Require(line.Contains("\"event\":\"done\"") && line.Contains("\"t\":\"2026-12-20T18:00:00\"") && !line.Contains('\n'), "Event line");
+// Timestamps and notifications.
+Require(GuideRules.Ago(TimeSpan.FromSeconds(10)) == "just now" && GuideRules.Ago(TimeSpan.FromMinutes(4.2)) == "4 min ago" && GuideRules.Ago(TimeSpan.FromMinutes(65)) == "1 h 05 ago", "Ago");
+var g1 = GuideRules.Parse("""{"id":"a","message":"m1","steps":[{"id":"s1","text":"one"}]}""");
+var g2 = GuideRules.Parse("""{"id":"a","message":"m2","steps":[{"id":"s1","text":"one"}]}""");
+var g3 = GuideRules.Parse("""{"id":"a","message":"m2","steps":[{"id":"s1","text":"one"},{"id":"s2","text":"two"}]}""");
+var g4 = GuideRules.Parse("""{"id":"b","title":"T","steps":[{"id":"s1","text":"one"}]}""");
+Require(GuideRules.Notice(g1, g2, 0) == "m2", "Notice: new message");
+Require(GuideRules.Notice(g2, g3, 0) == "New step: two", "Notice: new step");
+Require(GuideRules.Notice(g3, g4, 0) == "New checklist: T", "Notice: new checklist");
+Require(GuideRules.Notice(g2, g2, 0) == "Steps updated", "Notice: other change");
+Require(GuideRules.Recent(DateTime.Now.AddMinutes(-1), DateTime.Now) && !GuideRules.Recent(DateTime.Now.AddMinutes(-10), DateTime.Now), "Recent");
 Require(GuideRules.StepOpacity(.95f, 1, 0) == 1 && GuideRules.StepOpacity(.3f, -1, .3f) == .3f, "Opacity steps");
 var bad = GuideRules.Sanitize(new Settings { Background = float.NaN, Content = 0, X = float.PositiveInfinity, Folder = " " });
 Require(bad.Background == .85f && bad.Content == GuideRules.MinContent && bad.X == -1 && bad.Folder == GuideRules.DefaultFolder, "Sanitize");
